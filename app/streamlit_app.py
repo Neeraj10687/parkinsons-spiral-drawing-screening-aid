@@ -627,6 +627,16 @@ def get_css(theme):
     [data-testid="stFileUploaderDropzoneInstructions"] span {
         color: var(--accent) !important;
     }
+    /* The blanket text-colour rule above would otherwise make the Browse button's
+       label the same colour as its own background in one of the two themes. */
+    [data-testid="stFileUploaderDropzone"] button {
+        background: var(--badge-bg) !important;
+        border: 1px solid var(--accent) !important;
+    }
+    [data-testid="stFileUploaderDropzone"] button,
+    [data-testid="stFileUploaderDropzone"] button * {
+        color: var(--badge-text) !important;
+    }
 
     /* ---------- Radio, toggle, checkbox buttons ---------- */
     .stRadio > div, .stToggle, .stCheckbox {
@@ -817,6 +827,40 @@ def fig_to_base64(fig):
     return base64.b64encode(buf.read()).decode()
 
 
+def load_uploaded_spiral(data: bytes):
+    """Decode uploaded image bytes into a (256, 256, 1) float32 array in [0, 1].
+
+    Returns None if the bytes are not a readable image. Handles grayscale, colour,
+    16-bit and transparent PNGs (transparency is composited onto white so a
+    transparent background is not read as black).
+    """
+    if not data:
+        return None
+    try:
+        raw = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    except cv2.error:
+        return None
+    if raw is None or raw.size == 0:
+        return None
+    if raw.dtype == np.uint16:
+        raw = (raw // 257).astype(np.uint8)
+    elif raw.dtype != np.uint8:
+        raw = np.clip(raw, 0, 255).astype(np.uint8)
+    if raw.ndim == 3 and raw.shape[2] == 2:          # gray + alpha
+        raw = raw[:, :, 0]
+    elif raw.ndim == 3 and raw.shape[2] == 4:        # BGRA
+        alpha = raw[:, :, 3:4].astype(np.float32) / 255.0
+        bgr = raw[:, :, :3].astype(np.float32)
+        raw = (bgr * alpha + 255.0 * (1.0 - alpha)).astype(np.uint8)
+    if raw.ndim == 3:
+        raw = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+    img = cv2.resize(raw, (256, 256), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    return np.expand_dims(img, axis=-1)
+
+
+_rerun = getattr(st, "rerun", None) or getattr(st, "experimental_rerun")
+
+
 # =============================================================================
 # PAGE 1: Screening Demo
 # =============================================================================
@@ -859,29 +903,38 @@ if page == "Screening Demo":
 
     in_col1, in_col2 = st.columns([1, 1])
 
+    # The uploader's key changes whenever a random sample is requested, which gives a
+    # fresh, empty uploader (Streamlit cannot clear a file_uploader any other way).
+    if "uploader_key" not in st.session_state:
+        st.session_state["uploader_key"] = 0
+
     with in_col1:
         st.markdown("##### Upload your own spiral image")
-        uploaded_file = st.file_uploader("Choose a spiral image (PNG or JPG)", type=["png", "jpg", "jpeg"])
+        uploaded_file = st.file_uploader(
+            "Choose a spiral image (PNG or JPG)",
+            type=["png", "jpg", "jpeg"],
+            key=f"spiral_upload_{st.session_state['uploader_key']}",
+        )
         if uploaded_file is not None:
-            file_bytes = np.asarray(bytearray(uploaded_file.read()), dtype=np.uint8)
-            img = cv2.imdecode(file_bytes, cv2.IMREAD_GRAYSCALE)
-            if img is not None:
-                img = cv2.resize(img, (256, 256), interpolation=cv2.INTER_AREA)
-                img = img.astype(np.float32) / 255.0
-                img = np.expand_dims(img, axis=-1)
+            # getvalue() (not read()) so the bytes are still there on every rerun
+            img = load_uploaded_spiral(uploaded_file.getvalue())
+            if img is None:
+                st.error("Could not read this file as an image. Please upload a PNG or JPG.")
+            else:
                 image_to_test = img
                 true_filename = uploaded_file.name
+                # An upload replaces any earlier random sample
+                st.session_state.pop("random_idx", None)
 
     with in_col2:
         st.markdown("##### Or try a random sample from our dataset")
         if st.button("Show me a random spiral", key="random_btn", use_container_width=True):
-            idx = np.random.randint(0, len(images))
-            image_to_test = images[idx]
-            true_label = labels[idx]
-            true_filename = filenames[idx]
-            st.session_state['random_idx'] = idx
-        elif 'random_idx' in st.session_state:
-            idx = st.session_state['random_idx']
+            st.session_state["random_idx"] = int(np.random.randint(0, len(images)))
+            st.session_state["uploader_key"] += 1   # clear any uploaded file
+            _rerun()
+        # Only fall back to the random sample when nothing was uploaded
+        if image_to_test is None and "random_idx" in st.session_state:
+            idx = st.session_state["random_idx"]
             image_to_test = images[idx]
             true_label = labels[idx]
             true_filename = filenames[idx]
